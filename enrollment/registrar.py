@@ -105,9 +105,7 @@ def fetch_cursos(
     return data
 
 
-def inscribir_curso(
-    session: requests.Session, curso: Dict[str, Any]
-) -> bool:
+def inscribir_curso(session: requests.Session, curso: Dict[str, Any]) -> bool:
     """Intenta inscribir un curso.
 
     Devuelve ``True`` si el servidor confirmó la inscripción (``codMsg == 1``),
@@ -136,14 +134,17 @@ def inscribir_curso(
         # El servidor envía la respuesta con BOM UTF-8 (\ufeff); usar utf-8-sig para eliminarlo.
         resultado = json.loads(resp.content.decode("utf-8-sig"))
     except Exception:
-        logger.warning(
-            "Respuesta no-JSON para %s: %s", nombre, resp.text[:200]
-        )
+        logger.warning("Respuesta no-JSON para %s: %s", nombre, resp.text[:200])
         return False
 
     cod = resultado.get("codMsg")
     mensaje = resultado.get("mensaje", "")
-    logger.debug("Respuesta adicionarregistro para %s: codMsg=%s mensaje=%s", nombre, cod, mensaje)
+    logger.debug(
+        "Respuesta adicionarregistro para %s: codMsg=%s mensaje=%s",
+        nombre,
+        cod,
+        mensaje,
+    )
 
     if cod == 1:
         logger.info("✓ Inscripción exitosa: %s paralelo %s", nombre, paralelo)
@@ -151,6 +152,9 @@ def inscribir_curso(
     else:
         logger.warning(
             "✗ No se pudo inscribir %s paralelo %s — codMsg=%s: %s",
-            nombre, paralelo, cod, mensaje,
+            nombre,
+            paralelo,
+            cod,
+            mensaje,
         )
         return False

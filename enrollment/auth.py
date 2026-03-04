@@ -220,7 +220,11 @@ def obtener_session(username: str, password: str) -> tuple[requests.Session, str
                 )
             logger.info("Enviando credenciales al IdP...")
             return _saml_intento(username, password, ipreal)
-        except (RuntimeError, requests.exceptions.HTTPError, requests.exceptions.ConnectionError) as exc:
+        except (
+            RuntimeError,
+            requests.exceptions.HTTPError,
+            requests.exceptions.ConnectionError,
+        ) as exc:
             # Reintentar en errores transitorios del servidor (5xx):
             #   - HTTPError: raised by raise_for_status() en pasos 1-3
             #   - RuntimeError: raised explícitamente en el ACS 500
@@ -228,7 +232,10 @@ def obtener_session(username: str, password: str) -> tuple[requests.Session, str
             es_5xx = False
             if isinstance(exc, requests.exceptions.HTTPError):
                 es_5xx = exc.response is not None and exc.response.status_code in (
-                    500, 502, 503, 504
+                    500,
+                    502,
+                    503,
+                    504,
                 )
             elif isinstance(exc, RuntimeError):
                 es_5xx = any(code in str(exc) for code in ("500", "502", "503", "504"))
