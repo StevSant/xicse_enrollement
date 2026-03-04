@@ -60,6 +60,10 @@ def main() -> int:
         nombre = curso.get("descripcion", "<sin descripcion>")
         logger.info("Detectado: %s (paralelo %s)", nombre, paralelo)
         if paralelo == paralelo_objetivo:
+            boton = curso.get("boton", "Registrarme")
+            if boton != "Registrarme":
+                logger.info("(ya inscrito) %s paralelo %s — boton='%s'", nombre, paralelo, boton)
+                continue
             try:
                 ok = inscribir_curso(session, curso)
                 (inscritos if ok else fallidos).append(nombre)

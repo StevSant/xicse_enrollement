@@ -149,6 +149,10 @@ def inscribir_curso(session: requests.Session, curso: Dict[str, Any]) -> bool:
     if cod == 1:
         logger.info("✓ Inscripción exitosa: %s paralelo %s", nombre, paralelo)
         return True
+    elif cod == 2:
+        # Ya inscrito en este curso (el servidor lo confirmó en la propia petición)
+        logger.info("(ya inscrito) %s paralelo %s: %s", nombre, paralelo, mensaje)
+        return False
     else:
         logger.warning(
             "✗ No se pudo inscribir %s paralelo %s — codMsg=%s: %s",
