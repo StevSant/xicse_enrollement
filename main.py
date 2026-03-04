@@ -52,15 +52,20 @@ def main() -> int:
 
     logger.info("Se encontraron %d cursos", len(materias))
 
+    inscritos = []
+    fallidos = []
+
     for curso in materias:
         paralelo = curso.get("paralelo", "").upper()
         nombre = curso.get("descripcion", "<sin descripcion>")
         logger.info("Detectado: %s (paralelo %s)", nombre, paralelo)
         if paralelo == paralelo_objetivo:
             try:
-                inscribir_curso(session, curso)
+                ok = inscribir_curso(session, curso)
+                (inscritos if ok else fallidos).append(nombre)
             except Exception:
                 logger.exception("Error al intentar inscribir %s", nombre)
+                fallidos.append(nombre)
         else:
             logger.debug(
                 "Salteando %s: paralelo %s distinto de objetivo %s",
@@ -68,6 +73,18 @@ def main() -> int:
                 paralelo,
                 paralelo_objetivo,
             )
+
+    logger.info(
+        "Resumen: %d inscripción(es) exitosa(s), %d fallida(s).",
+        len(inscritos),
+        len(fallidos),
+    )
+    if inscritos:
+        for n in inscritos:
+            logger.info("  ✓ %s", n)
+    if fallidos:
+        for n in fallidos:
+            logger.info("  ✗ %s", n)
 
     return 0
 

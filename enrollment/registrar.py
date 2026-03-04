@@ -107,8 +107,13 @@ def fetch_cursos(
 
 def inscribir_curso(
     session: requests.Session, curso: Dict[str, Any]
-) -> requests.Response:
-    """Intenta inscribir un curso y devuelve la respuesta HTTP."""
+) -> bool:
+    """Intenta inscribir un curso.
+
+    Devuelve ``True`` si el servidor confirmó la inscripción (``codMsg == 1``),
+    ``False`` en cualquier otro caso (sin cupos, ya inscrito, etc.).
+    Lanza excepción si la respuesta HTTP no es 200 o no es JSON válido.
+    """
     url_inscribir = "https://aulavirtual.uleam.edu.ec/xisce/estudiante/index.php/gestregistro/adicionarregistro"
     payload_inscribir = {
         "idcurso": curso["idcurso"],
@@ -125,12 +130,27 @@ def inscribir_curso(
     logger.info("Intentando inscripción: %s (paralelo %s)", nombre, paralelo)
 
     resp = session.post(url_inscribir, data=payload_inscribir, timeout=30)
+    resp.raise_for_status()
 
-    logger.info("Respuesta %s para %s: %s", resp.status_code, nombre, resp.text[:200])
+    try:
+        # El servidor envía la respuesta con BOM UTF-8 (\ufeff); usar utf-8-sig para eliminarlo.
+        resultado = json.loads(resp.content.decode("utf-8-sig"))
+    except Exception:
+        logger.warning(
+            "Respuesta no-JSON para %s: %s", nombre, resp.text[:200]
+        )
+        return False
 
-    if resp.status_code == 200:
-        logger.info("Inscripción satisfactoria: %s paralelo %s", nombre, paralelo)
+    cod = resultado.get("codMsg")
+    mensaje = resultado.get("mensaje", "")
+    logger.debug("Respuesta adicionarregistro para %s: codMsg=%s mensaje=%s", nombre, cod, mensaje)
+
+    if cod == 1:
+        logger.info("✓ Inscripción exitosa: %s paralelo %s", nombre, paralelo)
+        return True
     else:
-        logger.warning("Fallo al inscribir %s: status=%s", nombre, resp.status_code)
-
-    return resp
+        logger.warning(
+            "✗ No se pudo inscribir %s paralelo %s — codMsg=%s: %s",
+            nombre, paralelo, cod, mensaje,
+        )
+        return False
