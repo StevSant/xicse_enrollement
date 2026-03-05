@@ -1,10 +1,76 @@
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from enrollment.logger_setup import setup_logging
 from enrollment.config import load_config
 from enrollment.auth import obtener_session
-from enrollment.registrar import fetch_periodo, fetch_cursos, inscribir_curso
+from enrollment.registrar import fetch_periodo, fetch_cursos, inscribir_curso, SessionExpiredError
 
+_MAX_GLOBAL_RETRIES = 5
+_GLOBAL_BACKOFF = 0.5  # backoff mínimo entre rondas de reintento
+_MAX_WORKERS = 6  # más hilos paralelos para inscripción
 
 logger = setup_logging()
+
+
+def _filtrar_cursos(materias, paralelo_objetivo):
+    """Filtra los cursos del paralelo objetivo que necesitan inscripción."""
+    a_inscribir = []
+    for curso in materias:
+        paralelo = curso.get("paralelo", "").upper()
+        nombre = curso.get("descripcion", "<sin descripcion>")
+        logger.info("Detectado: %s (paralelo %s)", nombre, paralelo)
+        if paralelo != paralelo_objetivo:
+            logger.debug(
+                "Salteando %s: paralelo %s distinto de objetivo %s",
+                nombre, paralelo, paralelo_objetivo,
+            )
+            continue
+        boton = curso.get("boton", "Registrarme")
+        if boton != "Registrarme":
+            logger.info(
+                "(ya inscrito) %s paralelo %s — boton='%s'", nombre, paralelo, boton
+            )
+            continue
+        a_inscribir.append(curso)
+    return a_inscribir
+
+
+def _inscribir_paralelo(session, cursos):
+    """Envía todas las inscripciones en paralelo usando hilos.
+
+    Devuelve (inscritos, fallidos, pendientes, session_expired).
+    """
+    inscritos = []
+    fallidos = []
+    pendientes = []
+
+    if not cursos:
+        return inscritos, fallidos, pendientes, False
+
+    workers = min(_MAX_WORKERS, len(cursos))
+    logger.info("Enviando %d inscripción(es) en paralelo (%d hilos)...", len(cursos), workers)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futuro_a_curso = {
+            pool.submit(inscribir_curso, session, curso): curso
+            for curso in cursos
+        }
+        session_expired = False
+        for futuro in as_completed(futuro_a_curso):
+            curso = futuro_a_curso[futuro]
+            nombre = curso.get("descripcion", "<sin descripcion>")
+            try:
+                ok = futuro.result()
+                (inscritos if ok else fallidos).append(nombre)
+            except SessionExpiredError:
+                logger.warning("Sesión expirada al inscribir %s", nombre)
+                session_expired = True
+                pendientes.append(curso)
+            except Exception:
+                logger.exception("Error al inscribir %s", nombre)
+                pendientes.append(curso)
+
+    return inscritos, fallidos, pendientes, session_expired
 
 
 def main() -> int:
@@ -39,10 +105,22 @@ def main() -> int:
     else:
         logger.info("Usando ID_PERIODO desde .env: %s", id_periodo)
 
-    try:
-        data = fetch_cursos(session, id_periodo, nivel)
-    except Exception:
-        logger.exception("Fallo al obtener la lista de cursos")
+    for _fetch_attempt in range(3):
+        try:
+            data = fetch_cursos(session, id_periodo, nivel)
+            break
+        except SessionExpiredError:
+            logger.warning("Sesión expirada al cargar cursos; re-autenticando...")
+            try:
+                session, gestregistro_html = obtener_session(username, password)
+            except Exception:
+                logger.exception("No se pudo re-autenticar tras expiración de sesión")
+                return 1
+        except Exception:
+            logger.exception("Fallo al obtener la lista de cursos")
+            return 1
+    else:
+        logger.error("Sesión sigue expirando tras múltiples re-autenticaciones")
         return 1
 
     materias = data.get("materias")
@@ -52,31 +130,41 @@ def main() -> int:
 
     logger.info("Se encontraron %d cursos", len(materias))
 
-    inscritos = []
-    fallidos = []
+    cursos_objetivo = _filtrar_cursos(materias, paralelo_objetivo)
+    if not cursos_objetivo:
+        logger.info("No hay cursos pendientes de inscripción para paralelo %s", paralelo_objetivo)
+        return 0
 
-    for curso in materias:
-        paralelo = curso.get("paralelo", "").upper()
-        nombre = curso.get("descripcion", "<sin descripcion>")
-        logger.info("Detectado: %s (paralelo %s)", nombre, paralelo)
-        if paralelo == paralelo_objetivo:
-            boton = curso.get("boton", "Registrarme")
-            if boton != "Registrarme":
-                logger.info("(ya inscrito) %s paralelo %s — boton='%s'", nombre, paralelo, boton)
-                continue
+    inscritos, fallidos, pendientes, _needs_reauth = _inscribir_paralelo(session, cursos_objetivo)
+
+    # Reintentar cursos que fallaron por errores transitorios
+    for ronda in range(1, _MAX_GLOBAL_RETRIES + 1):
+        if not pendientes:
+            break
+        wait = _GLOBAL_BACKOFF * ronda
+        logger.info(
+            "Reintentando %d curso(s) pendiente(s) en %.0fs (ronda %d/%d)...",
+            len(pendientes), wait, ronda, _MAX_GLOBAL_RETRIES,
+        )
+        time.sleep(wait)
+
+        # Re-autenticarse si la sesión expiró o tras varias rondas
+        if _needs_reauth or ronda >= 2:
+            logger.info("Re-autenticando sesión...")
             try:
-                ok = inscribir_curso(session, curso)
-                (inscritos if ok else fallidos).append(nombre)
+                session, _ = obtener_session(username, password)
+                _needs_reauth = False
             except Exception:
-                logger.exception("Error al intentar inscribir %s", nombre)
-                fallidos.append(nombre)
-        else:
-            logger.debug(
-                "Salteando %s: paralelo %s distinto de objetivo %s",
-                nombre,
-                paralelo,
-                paralelo_objetivo,
-            )
+                logger.warning("No se pudo re-autenticar; reintentando con sesión actual")
+
+        r_inscritos, r_fallidos, nuevos_pendientes, _needs_reauth = _inscribir_paralelo(session, pendientes)
+        inscritos.extend(r_inscritos)
+        fallidos.extend(r_fallidos)
+        pendientes = nuevos_pendientes
+
+    # Cursos que agotaron todos los reintentos
+    for curso in pendientes:
+        fallidos.append(curso.get("descripcion", "<sin descripcion>"))
 
     logger.info(
         "Resumen: %d inscripción(es) exitosa(s), %d fallida(s).",

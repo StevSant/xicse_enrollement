@@ -1,9 +1,30 @@
 import json
 import re
+import time
 from typing import Dict, Any
 import requests
 from bs4 import BeautifulSoup
 from .logger_setup import setup_logging
+
+_SESSION_EXPIRED_MARKERS = (
+    "Se venció el tiempo de sesión",
+    "Redireccionando al inicio",
+)
+
+
+class SessionExpiredError(Exception):
+    """Raised when the server indicates the session has expired."""
+
+_MAX_RETRIES = 4
+_BACKOFF_BASE = 0.3
+# Timeouts ultra-cortos: en época de matrículas, si no responde en 4-8s,
+# esa conexión está muerta. Cortar rápido y reintentar.
+_ESCALATING_TIMEOUTS = (4, 6, 8, 10)
+_TRANSIENT_EXCEPTIONS = (
+    requests.exceptions.Timeout,
+    requests.exceptions.ReadTimeout,
+    requests.exceptions.ConnectionError,
+)
 
 logger = setup_logging()
 
@@ -75,6 +96,14 @@ def fetch_periodo(html: str) -> int:
     return elegido["id"]
 
 
+def _is_transient(exc: Exception) -> bool:
+    if isinstance(exc, _TRANSIENT_EXCEPTIONS):
+        return True
+    if isinstance(exc, requests.exceptions.HTTPError):
+        return exc.response is not None and exc.response.status_code in (500, 502, 503, 504)
+    return False
+
+
 def fetch_cursos(
     session: requests.Session, id_periodo: int, nivel: int
 ) -> Dict[str, Any]:
@@ -85,24 +114,42 @@ def fetch_cursos(
     logger.info(
         "Solicitando lista de cursos (id_periodo=%s, nivel=%s)", id_periodo, nivel
     )
-    r = session.post(
-        url,
-        data=payload,
-        timeout=30,
-        headers={"Accept": "application/json, text/javascript, */*; q=0.01"},
-    )
-    r.raise_for_status()
 
-    text = r.content.decode("utf-8-sig")
-    logger.debug("Respuesta cargarcursos: %s", text[:500])
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        logger.exception("Error parseando JSON de cursos: %s", exc)
-        logger.debug("Contenido recibido (truncado): %s", text[:2000])
-        raise
+    for intento in range(1, _MAX_RETRIES + 1):
+        read_timeout = _ESCALATING_TIMEOUTS[min(intento - 1, len(_ESCALATING_TIMEOUTS) - 1)]
+        try:
+            r = session.post(
+                url,
+                data=payload,
+                timeout=(5, read_timeout),
+                headers={"Accept": "application/json, text/javascript, */*; q=0.01"},
+            )
+            r.raise_for_status()
 
-    return data
+            text = r.content.decode("utf-8-sig")
+            logger.debug("Respuesta cargarcursos: %s", text[:500])
+
+            if any(m in text for m in _SESSION_EXPIRED_MARKERS):
+                raise SessionExpiredError("Sesión expirada al cargar cursos")
+
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError as exc:
+                logger.exception("Error parseando JSON de cursos: %s", exc)
+                logger.debug("Contenido recibido (truncado): %s", text[:2000])
+                raise
+            return data
+        except Exception as exc:
+            if _is_transient(exc) and intento < _MAX_RETRIES:
+                wait = min(_BACKOFF_BASE * intento, 3)
+                logger.warning(
+                    "Error transitorio al cargar cursos (intento %d/%d, timeout=%ds: %s). "
+                    "Reintentando en %.1fs...",
+                    intento, _MAX_RETRIES, read_timeout, exc, wait,
+                )
+                time.sleep(wait)
+                continue
+            raise
 
 
 def inscribir_curso(session: requests.Session, curso: Dict[str, Any]) -> bool:
@@ -127,12 +174,30 @@ def inscribir_curso(session: requests.Session, curso: Dict[str, Any]) -> bool:
     paralelo = curso.get("paralelo", "?")
     logger.info("Intentando inscripción: %s (paralelo %s)", nombre, paralelo)
 
-    resp = session.post(url_inscribir, data=payload_inscribir, timeout=30)
-    resp.raise_for_status()
+    for intento in range(1, _MAX_RETRIES + 1):
+        read_timeout = _ESCALATING_TIMEOUTS[min(intento - 1, len(_ESCALATING_TIMEOUTS) - 1)]
+        try:
+            resp = session.post(url_inscribir, data=payload_inscribir, timeout=(5, read_timeout))
+            resp.raise_for_status()
+            break
+        except Exception as exc:
+            if _is_transient(exc) and intento < _MAX_RETRIES:
+                wait = min(_BACKOFF_BASE * intento, 3)
+                logger.warning(
+                    "Error transitorio al inscribir %s (intento %d/%d, timeout=%ds: %s). "
+                    "Reintentando en %.1fs...",
+                    nombre, intento, _MAX_RETRIES, read_timeout, exc, wait,
+                )
+                time.sleep(wait)
+                continue
+            raise
+
+    resp_text = resp.content.decode("utf-8-sig")
+    if any(m in resp_text for m in _SESSION_EXPIRED_MARKERS):
+        raise SessionExpiredError(f"Sesión expirada al inscribir {nombre}")
 
     try:
-        # El servidor envía la respuesta con BOM UTF-8 (\ufeff); usar utf-8-sig para eliminarlo.
-        resultado = json.loads(resp.content.decode("utf-8-sig"))
+        resultado = json.loads(resp_text)
     except Exception:
         logger.warning("Respuesta no-JSON para %s: %s", nombre, resp.text[:200])
         return False
@@ -150,7 +215,6 @@ def inscribir_curso(session: requests.Session, curso: Dict[str, Any]) -> bool:
         logger.info("✓ Inscripción exitosa: %s paralelo %s", nombre, paralelo)
         return True
     elif cod == 2:
-        # Ya inscrito en este curso (el servidor lo confirmó en la propia petición)
         logger.info("(ya inscrito) %s paralelo %s: %s", nombre, paralelo, mensaje)
         return False
     else:
