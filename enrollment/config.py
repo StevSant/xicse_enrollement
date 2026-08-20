@@ -77,4 +77,28 @@ def load_config() -> Dict[str, Any]:
         logger.warning(f"PARALELO_OBJETIVO inválido ('{paralelo}'), usando 'A'")
         paralelo = "A"
     cfg["paralelo_objetivo"] = paralelo
+    cfg["course_load_deadline_seconds"] = max(
+        60,
+        _as_int(
+            os.getenv("COURSE_LOAD_DEADLINE_SECONDS") or "900",
+            900,
+            varname="COURSE_LOAD_DEADLINE_SECONDS",
+        ),
+    )
+    cfg["course_retry_backoff_seconds"] = max(
+        5,
+        _as_int(
+            os.getenv("COURSE_RETRY_BACKOFF_SECONDS") or "10",
+            10,
+            varname="COURSE_RETRY_BACKOFF_SECONDS",
+        ),
+    )
+    cfg["course_retry_backoff_max_seconds"] = max(
+        15,
+        _as_int(
+            os.getenv("COURSE_RETRY_BACKOFF_MAX_SECONDS") or "60",
+            60,
+            varname="COURSE_RETRY_BACKOFF_MAX_SECONDS",
+        ),
+    )
     return cfg

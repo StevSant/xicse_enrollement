@@ -1,25 +1,28 @@
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import ipaddress
 from urllib.parse import urlparse, parse_qs, urljoin
 
 import requests
 from bs4 import BeautifulSoup
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 from enrollment.logger_setup import setup_logging
 
 logger = setup_logging()
 
-_PORTAL_URL = "http://aulavirtual.uleam.edu.ec/xisce/principal/"
+_PORTAL_URL = "https://aulavirtual.uleam.edu.ec/xisce/principal/"
 _ACS_URL = "https://aulavirtual.uleam.edu.ec/auth/module.php/saml/sp/saml2-acs.php/auth"
 _GESTREGISTRO_URL = (
     "https://aulavirtual.uleam.edu.ec"
     "/xisce/estudiante/index.php/gestregistro/gestregistro"
 )
 
-# Timeouts ultra-agresivos: en época de matrículas, si no responde en 5s,
-# esa conexión está muerta. Mejor cortar y reintentar inmediatamente.
-_ESCALATING_TIMEOUTS = (5, 7, 10, 12)
+# Login is a multi-step, stateful SAML flow. One flow at a time is safer than
+# racing several flows with the same credentials against an already busy IdP.
+# During enrollment peaks the IdP can take longer than the normal 10-second
+# request window. Fewer, longer sequential attempts create less SAML state
+# than starting a new flow after a premature timeout.
+_ESCALATING_TIMEOUTS = (15, 25, 35)
+_AUTH_MAX_ATTEMPTS = len(_ESCALATING_TIMEOUTS)
+_AUTH_BACKOFF_BASE = 2.0
 
 _BROWSER_HEADERS = {
     "User-Agent": (
@@ -61,6 +64,10 @@ def _get_public_ip() -> str:
         try:
             r = requests.get(url, timeout=5)
             ip = r.text.strip()
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError:
+                continue
             if ip:
                 logger.debug("IP pública detectada: %s", ip)
                 return ip
@@ -72,39 +79,25 @@ def _get_public_ip() -> str:
 
 def _make_session() -> requests.Session:
     session = requests.Session()
-    # Reintentos mínimos a nivel HTTP — solo para errores de conexión en GETs.
-    # NO reintentar POSTs a nivel urllib3 (riesgo de doble-inscripción).
-    # Los reintentos reales los maneja la capa de aplicación, más rápido.
-    retries = Retry(
-        total=2,
-        backoff_factor=0.3,
-        backoff_max=2,
-        status_forcelist=[502, 503, 504],
-        allowed_methods=frozenset(["GET", "HEAD"]),
-        connect=2,
-        read=1,
-    )
-    adapter = HTTPAdapter(
-        max_retries=retries,
-        pool_connections=10,
-        pool_maxsize=10,
-    )
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
+    # Do not install urllib3 retries here. A SAML GET can already be running
+    # on the portal when the client-side timeout expires; an adapter retry
+    # would silently start another request before the application backoff.
+    # All retries are intentionally handled by ``obtener_session`` so there
+    # is only one active SAML flow at a time.
     session.headers.update(_BROWSER_HEADERS)
     return session
 
 
-def _saml_intento(
+def _saml_intento_impl(
+    session: requests.Session,
     username: str, password: str, ipreal: str, timeout: int = 30
 ) -> tuple[requests.Session, str]:
-    """Realiza UN intento del flujo SAML completo con una sesión NUEVA.
+    """Realiza un intento SAML usando la sesión recibida.
 
     Devuelve ``(session, gestregistro_html)`` si tiene éxito.
     Lanza ``RuntimeError`` si el ACS devuelve 500 (estado perdido en el servidor)
     o cualquier otro error inesperado.
     """
-    session = _make_session()
     logger.debug("Timeout para este intento: %ds", timeout)
 
     # ── Paso 1: visitar el portal → redirects SAML → formulario de login ──
@@ -237,6 +230,18 @@ def _saml_intento(
     return session, gestregistro_html
 
 
+def _saml_intento(
+    username: str, password: str, ipreal: str, timeout: int = 30
+) -> tuple[requests.Session, str]:
+    """Run one SAML attempt and close its session when it fails."""
+    session = _make_session()
+    try:
+        return _saml_intento_impl(session, username, password, ipreal, timeout)
+    except Exception:
+        session.close()
+        raise
+
+
 def _es_transitorio(exc: Exception) -> bool:
     if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ReadTimeout)):
         return True
@@ -262,61 +267,46 @@ def _es_transitorio(exc: Exception) -> bool:
 def obtener_session(username: str, password: str) -> tuple[requests.Session, str]:
     """Realiza el flujo SAML completo y devuelve ``(session, gestregistro_html)``.
 
-    Estrategia "racing": lanza varios intentos SAML en paralelo y usa el
-    primero que tenga éxito. Esto es mucho más rápido cuando el servidor está
-    sobrecargado porque no espera secuencialmente a que cada intento falle.
+    Ejecuta un único flujo por intento y aplica backoff entre intentos. El
+    flujo SAML crea estado en el servidor; lanzar varios en paralelo aumenta
+    la carga y puede invalidar estados mientras el portal está saturado.
     """
-    _MAX_RONDAS = 4          # rondas de racing
-    _PARALELOS_POR_RONDA = 3  # intentos simultáneos por ronda
-    _BACKOFF_ENTRE_RONDAS = 1.0  # segundos entre rondas (mínimo)
-
     ipreal = _get_public_ip()
-    logger.info("Iniciando flujo SAML con racing... (ipreal=%s)", ipreal)
+    logger.info("Iniciando flujo SAML con un único intento activo")
 
-    last_exc = None
-    for ronda in range(1, _MAX_RONDAS + 1):
-        if ronda > 1:
-            wait = _BACKOFF_ENTRE_RONDAS * ronda
+    last_exc: Exception | None = None
+    for intento in range(1, _AUTH_MAX_ATTEMPTS + 1):
+        timeout = _ESCALATING_TIMEOUTS[intento - 1]
+        if intento > 1:
+            wait = _AUTH_BACKOFF_BASE * (2 ** (intento - 2))
             logger.info(
-                "Ronda %d/%d de racing SAML (esperando %.0fs)...",
-                ronda, _MAX_RONDAS, wait,
+                "Reintentando autenticación en %.1fs (intento %d/%d)...",
+                wait, intento, _AUTH_MAX_ATTEMPTS,
             )
             time.sleep(wait)
 
-        timeout = _ESCALATING_TIMEOUTS[min(ronda - 1, len(_ESCALATING_TIMEOUTS) - 1)]
         logger.info(
-            "Lanzando %d intentos SAML en paralelo (timeout=%ds)...",
-            _PARALELOS_POR_RONDA, timeout,
+            "Ejecutando flujo SAML (timeout=%ds, intento %d/%d)...",
+            timeout, intento, _AUTH_MAX_ATTEMPTS,
         )
 
-        with ThreadPoolExecutor(max_workers=_PARALELOS_POR_RONDA) as pool:
-            futuros = [
-                pool.submit(_saml_intento, username, password, ipreal, timeout)
-                for _ in range(_PARALELOS_POR_RONDA)
-            ]
-            for futuro in as_completed(futuros):
-                try:
-                    result = futuro.result()
-                    # Cancelar los demás intentos pendientes
-                    for f in futuros:
-                        f.cancel()
-                    logger.info("SAML racing exitoso en ronda %d", ronda)
-                    return result
-                except (
-                    RuntimeError,
-                    requests.exceptions.HTTPError,
-                    requests.exceptions.ConnectionError,
-                    requests.exceptions.Timeout,
-                    requests.exceptions.ReadTimeout,
-                    requests.exceptions.RetryError,
-                ) as exc:
-                    last_exc = exc
-                    if _es_transitorio(exc):
-                        logger.debug("Intento SAML falló (transitorio): %s", exc)
-                    else:
-                        # Error no transitorio (credenciales malas, etc.) → abortar
-                        raise
+        try:
+            result = _saml_intento(username, password, ipreal, timeout)
+            logger.info("Autenticación SAML exitosa en el intento %d", intento)
+            return result
+        except (
+            RuntimeError,
+            requests.exceptions.HTTPError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ReadTimeout,
+            requests.exceptions.RetryError,
+        ) as exc:
+            last_exc = exc
+            if not _es_transitorio(exc):
+                raise
+            logger.warning("Intento SAML transitorio falló: %s", exc)
 
     raise RuntimeError(
-        f"Se agotaron {_MAX_RONDAS} rondas de racing SAML. Último error: {last_exc}"
+        f"Se agotaron {_AUTH_MAX_ATTEMPTS} intentos SAML. Último error: {last_exc}"
     )
