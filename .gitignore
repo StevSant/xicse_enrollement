@@ -12,3 +12,10 @@ wheels/
 # Local credentials
 .env
 .runtime/
+
+# Local tooling and generated output
+.claude/
+.playwright-mcp/
+*.log
+.mypy_cache/
+.uv-cache/
